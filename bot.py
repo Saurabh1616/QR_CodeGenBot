@@ -2,12 +2,13 @@ import asyncio
 import hmac
 import io
 import os
+import secrets
 import signal
 import qrcode
 from aiohttp import web
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
-from telegram.error import BadRequest
+from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram.error import BadRequest, TelegramError
 
 # --- CONFIGURATION ---
 TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TOKEN") or "").strip()
@@ -17,6 +18,10 @@ WEBHOOK_URL = (os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_
 WEBHOOK_PATH = "/" + os.environ.get("WEBHOOK_PATH", "/webhook").strip().lstrip("/")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 PORT = int(os.environ.get("PORT", "8080"))
+
+# Pending inputs saved while user joins the channel
+pending_qr: dict[str, tuple[int, str]] = {}
+
 
 # --- CORE LOGIC ---
 async def is_user_subscribed(app, user_id):
@@ -53,13 +58,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     subscribed = await is_user_subscribed(context.application, user_id)
     
     if not subscribed:
-        # Create a "Join Channel" button
-        keyboard = [[InlineKeyboardButton("📢 Join Channel", url=CHANNEL_LINK)]]
+        token = secrets.token_urlsafe(6)[:8]
+        pending_qr[token] = (user_id, update.message.text)
+        if len(pending_qr) > 2000:
+            for old_k in list(pending_qr.keys())[:500]:
+                pending_qr.pop(old_k, None)
+
+        keyboard = [
+            [InlineKeyboardButton("📢 Join Channel", url=CHANNEL_LINK)],
+            [InlineKeyboardButton("🔄 Try Again", callback_data=f"try_again:{token}")],
+        ]
         reply_markup = InlineKeyboardMarkup(keyboard)
-        
+
         await update.message.reply_text(
-            "🚫 **Access Denied!**\n\nYou must join our channel to use this bot.",
-            reply_markup=reply_markup
+            "🚫 <b>Access Denied!</b>\n\n"
+            "You must join our channel to use this bot.\n"
+            "After joining, tap <b>🔄 Try Again</b> — no need to resend your link!",
+            parse_mode="HTML",
+            reply_markup=reply_markup,
         )
         return
 
@@ -68,6 +84,32 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("⏳ Generating your Snorlax QR code...")
     qr_image = generate_qr(user_input)
     await update.message.reply_photo(photo=qr_image, caption=f"✅ QR Code for: {user_input}")
+
+
+async def try_again_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+    user_id = query.from_user.id
+    token = query.data.split(":", 1)[-1]
+    entry = pending_qr.get(token)
+    if entry is None or entry[0] != user_id:
+        await query.answer("⌛ This button expired. Please send your text/link again.", show_alert=True)
+        return
+
+    if not await is_user_subscribed(context.application, user_id):
+        await query.answer("❌ You haven't joined the channel yet! Please join and tap Try Again.", show_alert=True)
+        return
+
+    pending_qr.pop(token, None)
+    user_input = entry[1]
+    await query.answer("✅ Verified! Generating your QR code...")
+    try:
+        await query.message.edit_text("⏳ Generating your Snorlax QR code...")
+    except TelegramError:
+        pass
+    qr_image = generate_qr(user_input)
+    await query.message.reply_photo(photo=qr_image, caption=f"✅ QR Code for: {user_input}")
 
 async def run_webhook_server(app) -> None:
     """Run the bot behind an aiohttp webhook + /health HTTP server."""
@@ -130,6 +172,7 @@ def main() -> None:
 
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(try_again_callback, pattern=r"^try_again:"))
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_message))
 
     if WEBHOOK_URL:
