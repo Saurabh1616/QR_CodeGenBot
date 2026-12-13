@@ -4,6 +4,7 @@ import io
 import os
 import secrets
 import signal
+import time
 import qrcode
 from aiohttp import web
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -21,6 +22,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 
 # Pending inputs saved while user joins the channel
 pending_qr: dict[str, tuple[int, str]] = {}
+BOOT_TIME = time.monotonic()
 
 
 # --- CORE LOGIC ---
@@ -50,6 +52,20 @@ def generate_qr(text):
 # --- HANDLERS ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("👋 Welcome to Snorlax QR Generator! Send me any text or link to begin.")
+
+
+async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    t0 = time.perf_counter()
+    msg = await update.message.reply_text("🏓 Checking ping...")
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    uptime_s = max(0, int(time.monotonic() - BOOT_TIME))
+    hrs, rem = divmod(uptime_s, 3600)
+    mins, secs = divmod(rem, 60)
+    await msg.edit_text(
+        f"🏓 <b>Pong!</b>\n⚡ <b>Latency:</b> <code>{latency_ms:.0f} ms</code>\n"
+        f"⏱ <b>Uptime:</b> <code>{hrs}h {mins}m {secs}s</code>\n🤖 <b>Status:</b> Active &amp; Online",
+        parse_mode="HTML",
+    )
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -172,6 +188,7 @@ def main() -> None:
 
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("ping", ping))
     app.add_handler(CallbackQueryHandler(try_again_callback, pattern=r"^try_again:"))
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_message))
 
